@@ -5,13 +5,15 @@
 ```bash
 git clone <repo>
 cd rmjcd
-pip install -e ".[dev]"
+uv sync --group dev
 ```
+
+This creates a `.venv` and installs all dependencies (including dev tools) locked to `uv.lock`.
 
 ## Running tests
 
 ```bash
-pytest tests/ -v
+uv run pytest tests/ -v
 ```
 
 All tests mock external dependencies (rclone, rtcwake, qtfb socket) so no device or Jottacloud account is needed.
@@ -19,13 +21,13 @@ All tests mock external dependencies (rclone, rtcwake, qtfb socket) so no device
 ## Linting
 
 ```bash
-ruff check src/ tests/
+uv run ruff check src/ tests/
 ```
 
 Fix issues automatically:
 
 ```bash
-ruff check --fix src/ tests/
+uv run ruff check --fix src/ tests/
 ```
 
 ## Project structure
@@ -34,6 +36,8 @@ ruff check --fix src/ tests/
 src/rmjcd/
   main.py        — entry point and main loop
   display.py     — reMarkable 2 screen via qtfb socket
+  input.py       — raw Linux touch event reader
+  ui.py          — popup overlay UI (PIL)
   jottacloud.py  — rclone wrapper for Jottacloud
   sleep.py       — rtcwake hibernate/wake wrapper
 tests/           — unit tests (all mocked)
@@ -45,8 +49,18 @@ deploy.sh        — rsync helper to push to device
 
 1. Fork the repo and create a branch
 2. Make your changes with tests
-3. Ensure `pytest` and `ruff check` both pass
+3. Ensure `uv run pytest` and `uv run ruff check` both pass
 4. Open a pull request
+
+## Updating dependencies
+
+```bash
+uv add <package>          # add a runtime dep
+uv add --group dev <pkg>  # add a dev dep
+uv lock                   # regenerate uv.lock
+```
+
+Commit `uv.lock` alongside any dependency changes.
 
 ## On-device testing
 

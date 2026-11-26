@@ -88,9 +88,9 @@ This approach is stable across firmware updates (unlike older address-based hook
 ## Development
 
 ```bash
-pip install -e ".[dev]"
-pytest tests/ -v        # run tests (no device needed)
-ruff check src/ tests/  # lint
+uv sync --group dev          # install all deps into .venv (uses uv.lock)
+uv run pytest tests/ -v      # run tests (no device needed)
+uv run ruff check src/ tests/ # lint
 ```
 
 Tests mock all subprocess calls and the display socket, so they run anywhere.
