@@ -7,7 +7,7 @@
 //!   Main                          Choose source / folder browser
 //!   ┌──────── Options ────────┐   ┌──── jotta (Archive): Photos ────┐
 //!   │ Source: [jotta: Remark…]│   │ ↑  Up                           │
-//!   │ Sleep:  [10 min ▼]      │   │ 2023/                           │
+//!   │ Every:  [1 hour ▼]      │   │ 2023/                           │
 //!   │ [Next Image] [Close App]│   │ 2024/                           │
 //!   └─────────────────────────┘   │ [◀ Prev]   1/3   [Next ▶]       │
 //!                                 │ [Use this folder]   [Back]      │
@@ -39,8 +39,9 @@ const SEP_H: i32 = 8;
 const BTN_H: i32 = 100;
 const PAD: i32 = 24;
 
-pub const SLEEP_OPTIONS: [u32; 6] = [5, 10, 15, 20, 30, 60];
-const DROP_H: i32 = SLEEP_OPTIONS.len() as i32 * DROP_ITEM_H;
+/// Choices for how often the photo changes, in minutes.
+pub const INTERVAL_OPTIONS: [u32; 6] = [15, 30, 60, 120, 180, 240];
+const DROP_H: i32 = INTERVAL_OPTIONS.len() as i32 * DROP_ITEM_H;
 const BASE_H: i32 = TITLE_H + 2 * ROW_H + SEP_H + BTN_H + PAD;
 const OPEN_H: i32 = BASE_H + DROP_H;
 
@@ -70,6 +71,15 @@ static FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 fn font() -> &'static FontArc {
     static FONT: OnceLock<FontArc> = OnceLock::new();
     FONT.get_or_init(|| FontArc::try_from_slice(FONT_BYTES).expect("embedded font is valid"))
+}
+
+/// `15 min`, `1 hour`, `3 hours`.
+pub fn interval_label(minutes: u32) -> String {
+    match minutes {
+        60 => "1 hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} min"),
+    }
 }
 
 /// Hidden tap zones along the left/right edges while no popup is open.
@@ -125,8 +135,8 @@ pub enum TapResult {
     Outside,
     Next,
     Quit,
-    /// A new sleep duration was picked (minutes); re-render.
-    SleepChanged(u32),
+    /// A new photo interval was picked (minutes); re-render.
+    IntervalChanged(u32),
     /// Internal state changed or nothing hit; re-render.
     Redraw,
     /// Fetch the remote list, then call [`Popup::set_remotes`].
@@ -249,7 +259,7 @@ fn main_layout(dropdown_open: bool) -> MainLayout {
     let db_w = 280;
     let drop_top = y + TITLE_H + 2 * ROW_H;
     let drop_items = if dropdown_open {
-        (0..SLEEP_OPTIONS.len() as i32)
+        (0..INTERVAL_OPTIONS.len() as i32)
             .map(|i| Rect::new(db_x, drop_top + i * DROP_ITEM_H, db_w, DROP_ITEM_H))
             .collect()
     } else {
@@ -273,16 +283,16 @@ fn list_popup_rect() -> Rect {
 }
 
 pub struct Popup {
-    pub sleep_minutes: u32,
+    pub interval_minutes: u32,
     pub source: Source,
     view: View,
     remotes_cache: Option<Vec<String>>,
 }
 
 impl Popup {
-    pub fn new(sleep_minutes: u32, source: Source) -> Self {
+    pub fn new(interval_minutes: u32, source: Source) -> Self {
         Self {
-            sleep_minutes,
+            interval_minutes,
             source,
             view: View::Main {
                 dropdown_open: false,
@@ -378,11 +388,11 @@ impl Popup {
             return TapResult::Outside;
         }
         if let Some(i) = l.drop_items.iter().position(|r| r.contains(x, y)) {
-            self.sleep_minutes = SLEEP_OPTIONS[i];
+            self.interval_minutes = INTERVAL_OPTIONS[i];
             self.view = View::Main {
                 dropdown_open: false,
             };
-            return TapResult::SleepChanged(self.sleep_minutes);
+            return TapResult::IntervalChanged(self.interval_minutes);
         }
         if l.drop_btn.contains(x, y) {
             self.view = View::Main {
@@ -515,9 +525,9 @@ impl Popup {
         let label = fit_text(&format!("{}  ›", self.source.label()), 26.0, sb.w - 24);
         text(c, sb.x + 12, sb.cy(), &label, 26.0, Anchor::Left);
 
-        // Sleep row
+        // Interval row
         let db = l.drop_btn;
-        text(c, p.x + 20, db.cy(), "Sleep:", 30.0, Anchor::Left);
+        text(c, p.x + 20, db.cy(), "Every:", 30.0, Anchor::Left);
         rect(
             c,
             db,
@@ -526,15 +536,15 @@ impl Popup {
             2,
         );
         let arrow = if dropdown_open { "▲" } else { "▼" };
-        let label = format!("{} min  {arrow}", self.sleep_minutes);
+        let label = format!("{}  {arrow}", interval_label(self.interval_minutes));
         text(c, db.cx(), db.cy(), &label, 30.0, Anchor::Middle);
 
         let mut sep_y = p.y + TITLE_H + 2 * ROW_H;
-        for (r, &opt) in l.drop_items.iter().zip(SLEEP_OPTIONS.iter()) {
-            let selected = opt == self.sleep_minutes;
+        for (r, &opt) in l.drop_items.iter().zip(INTERVAL_OPTIONS.iter()) {
+            let selected = opt == self.interval_minutes;
             rect(c, *r, if selected { GRAY_MED } else { WHITE }, GRAY_MED, 1);
             let check = if selected { "✓  " } else { "    " };
-            let label = format!("{check}{opt} minutes");
+            let label = format!("{check}{}", interval_label(opt));
             text(c, r.x + 16, r.cy(), &label, 26.0, Anchor::Left);
             sep_y = r.y2();
         }
@@ -852,13 +862,13 @@ mod tests {
     }
 
     #[test]
-    fn sleep_dropdown() {
-        for (i, &opt) in SLEEP_OPTIONS.iter().enumerate() {
+    fn interval_dropdown() {
+        for (i, &opt) in INTERVAL_OPTIONS.iter().enumerate() {
             let mut p = popup();
             open_dropdown(&mut p);
             let item = main_layout(true).drop_items[i];
-            assert_eq!(tap(&mut p, item), TapResult::SleepChanged(opt));
-            assert_eq!(p.sleep_minutes, opt);
+            assert_eq!(tap(&mut p, item), TapResult::IntervalChanged(opt));
+            assert_eq!(p.interval_minutes, opt);
         }
     }
 
@@ -985,6 +995,14 @@ mod tests {
         assert_eq!(edge_zone(SW - 141), None);
         assert_eq!(edge_zone(SW - 140), Some(Edge::Next));
         assert_eq!(edge_zone(SW - 1), Some(Edge::Next));
+    }
+
+    #[test]
+    fn interval_labels() {
+        assert_eq!(interval_label(15), "15 min");
+        assert_eq!(interval_label(60), "1 hour");
+        assert_eq!(interval_label(180), "3 hours");
+        assert_eq!(interval_label(90), "90 min");
     }
 
     #[test]

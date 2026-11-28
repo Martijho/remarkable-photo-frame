@@ -47,6 +47,7 @@ src/
   ui.rs          — popup: options, source picker, folder browser
   rclone.rs      — remotes, folders and images via rclone
   loader.rs      — picks the next image, prefetches it in the background
+  schedule.rs    — when the photo changes: interval, quiet hours, local time
   eink.rs        — grayscale, contrast and dithering for the e-ink panel
   state.rs       — choices saved across restarts
   sleep.rs       — suspend + RTC wake alarm via sysfs

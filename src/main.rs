@@ -1,14 +1,15 @@
 //! reMarkable 2 cloud photo slideshow.
 //!
 //! Shows a random image from an rclone remote folder (Jottacloud, Google Drive,
-//! …) fullscreen, waits N minutes, suspends the device for N minutes and repeats.
+//! …) fullscreen and changes it on a schedule (e.g. every hour, not at night),
+//! keeping the tablet suspended in between.
 //! Runs as an AppLoad app on the tablet, or in a window on a PC with
 //! `--features desktop`.
 //!
 //! Touch interaction:
 //!   - Tap the right/left edge for the next/previous image.
 //!   - Tap anywhere else to open the Options popup: change the source (remote +
-//!     folder), the sleep time, jump to the next image, or close the app. Tap
+//!     folder), how often the photo changes, jump to the next image, or close the app. Tap
 //!     outside the popup to dismiss it.
 //!
 //! The screen never waits on the network: downloads and folder listings run
@@ -28,6 +29,7 @@ mod loader;
 #[cfg(not(feature = "desktop"))]
 mod qtfb;
 mod rclone;
+mod schedule;
 mod sleep;
 mod state;
 mod ui;
@@ -49,6 +51,12 @@ const PREFETCH_RETRY: Duration = Duration::from_secs(30);
 /// How long suspending may wait for a download in progress to finish, so the
 /// next image is ready (no network needed) when the tablet wakes.
 const MAX_SLEEP_HOLD: Duration = Duration::from_secs(120);
+/// Stay awake this long after a tap, so the app can be used.
+const AWAKE_AFTER_TAP: Duration = Duration::from_secs(120);
+/// Don't suspend for less than this; just wait.
+const MIN_SUSPEND_SECS: i64 = 60;
+/// Waking this close to the scheduled change counts as on time.
+const WAKE_SLACK_SECS: i64 = 30;
 
 #[macro_export]
 macro_rules! log {
@@ -156,13 +164,19 @@ fn load_env_file() {
 /// What the popup can change; saved to the state file.
 struct Settings {
     source: Source,
-    sleep_minutes: u32,
+    interval_minutes: u32,
+    quiet: Option<(u32, u32)>,
 }
 
 impl Settings {
     /// `.env` defaults, overridden by previously saved choices.
     fn load() -> Self {
         let saved = state::load();
+        let quiet_env = env_or("QUIET_HOURS", "0-6");
+        let quiet = schedule::parse_quiet(&quiet_env).unwrap_or_else(|e| {
+            log!("WARNING QUIET_HOURS {e}; using 0-6");
+            Some((0, 6))
+        });
         Self {
             source: Source {
                 remote: saved
@@ -170,23 +184,46 @@ impl Settings {
                     .unwrap_or_else(|| env_or("JOTTA_REMOTE", "jotta")),
                 folder: saved.folder.unwrap_or_else(|| env_or("JOTTA_FOLDER", "")),
             },
-            sleep_minutes: saved
-                .sleep_minutes
-                .unwrap_or_else(|| env_num("SLEEP_MINUTES", 10))
+            interval_minutes: saved
+                .interval_minutes
+                .unwrap_or_else(|| env_num("INTERVAL_MINUTES", 60))
                 .max(1),
+            quiet,
         }
     }
 
     fn save(&self) {
         state::save(&state::State::from_settings(
             &self.source,
-            self.sleep_minutes,
+            self.interval_minutes,
         ));
+    }
+
+    fn schedule(&self) -> schedule::Schedule {
+        schedule::Schedule {
+            interval_minutes: self.interval_minutes,
+            quiet: self.quiet,
+        }
     }
 }
 
 fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("rmjcd")
+}
+
+/// Log xochitl's own sleep settings: if its idle timer fires while the app
+/// runs, it suspends the tablet with its sleep screen over the photo.
+fn log_xochitl_sleep_settings() {
+    let conf = "/home/root/.config/remarkable/xochitl.conf";
+    let Ok(text) = std::fs::read_to_string(conf) else {
+        return;
+    };
+    for line in text.lines() {
+        let l = line.to_ascii_lowercase();
+        if l.contains("suspend") || l.contains("sleep") || l.contains("idle") {
+            log!("xochitl.conf: {}", line.trim());
+        }
+    }
 }
 
 /// A popup listing finished on a background thread.
@@ -208,24 +245,28 @@ struct App {
     listed_rx: Receiver<Listed>,
     /// Popup listings still running.
     listings: usize,
-    /// The next image was asked for (by a tap, the timer or at startup) and
-    /// is shown as soon as it's ready.
+    /// The next image was asked for (by a tap, the schedule or at startup)
+    /// and is shown as soon as it's ready.
     waiting: bool,
-    /// A photo (not an error message) is on screen.
-    shown: bool,
-    /// When to move on: suspend after a photo, retry after an error.
-    deadline: Instant,
+    /// When the photo changes next (unix seconds).
+    next_change: i64,
+    /// Stay awake (don't suspend) until then: after a tap, so the app can be
+    /// used.
+    awake_until: Instant,
+    /// When suspending was first held back for a download to finish.
+    hold_since: Option<Instant>,
     /// Don't start another download before this (after a failure).
     retry_at: Option<Instant>,
 }
 
 impl App {
-    fn period(&self) -> Duration {
-        if self.shown {
-            Duration::from_secs(u64::from(self.settings.sleep_minutes) * 60)
-        } else {
-            RETRY_DELAY
-        }
+    fn schedule_next_change(&mut self) {
+        let now = schedule::now();
+        self.next_change = self
+            .settings
+            .schedule()
+            .next_change(now, schedule::local_offset);
+        log!("Next photo at {}.", schedule::local_hhmm(self.next_change));
     }
 
     /// Pick up finished downloads and listings.
@@ -235,12 +276,15 @@ impl App {
             if self.waiting {
                 // The user is waiting for it: say what went wrong.
                 self.waiting = false;
-                self.shown = false;
                 self.display.show_message(&format!(
                     "{msg}\n\nTap the screen to change the source.\nRetrying in a minute."
                 ));
-                self.deadline = Instant::now() + RETRY_DELAY;
-                self.retry_at = Some(self.deadline);
+                self.next_change = self.settings.schedule().retry(
+                    schedule::now(),
+                    RETRY_DELAY.as_secs() as i64,
+                    schedule::local_offset,
+                );
+                self.retry_at = Some(Instant::now() + RETRY_DELAY);
             } else {
                 // A background download for later: just try again soon.
                 self.retry_at = Some(Instant::now() + PREFETCH_RETRY);
@@ -272,8 +316,7 @@ impl App {
         if let Some(frame) = self.loader.next(&self.settings.source) {
             self.display.show_frame(frame);
             self.waiting = false;
-            self.shown = true;
-            self.deadline = Instant::now() + self.period();
+            self.schedule_next_change();
         }
     }
 
@@ -294,7 +337,7 @@ impl App {
 
     fn request_next(&mut self) {
         self.waiting = true;
-        self.retry_at = None; // the user asked: try right away
+        self.retry_at = None; // try right away
     }
 
     fn close_popup(&mut self) {
@@ -312,7 +355,7 @@ impl App {
 
     /// Handle one tap; `false` = quit.
     fn tap(&mut self, x: i32, y: i32) -> bool {
-        self.deadline = Instant::now() + self.period();
+        self.awake_until = Instant::now() + AWAKE_AFTER_TAP;
         let Some(p) = self.popup.as_mut() else {
             match ui::edge_zone(x) {
                 Some(ui::Edge::Next) => {
@@ -323,12 +366,13 @@ impl App {
                     Some(frame) => {
                         self.display.show_frame(frame);
                         self.waiting = false;
-                        self.shown = true;
+                        self.schedule_next_change();
                     }
                     None => log!("No earlier image to go back to."),
                 },
                 None => {
-                    let p = Popup::new(self.settings.sleep_minutes, self.settings.source.clone());
+                    let p =
+                        Popup::new(self.settings.interval_minutes, self.settings.source.clone());
                     self.display.show_popup(p.render());
                     self.popup = Some(p);
                 }
@@ -343,11 +387,13 @@ impl App {
                 self.request_next();
             }
             TapResult::Quit => return false,
-            TapResult::SleepChanged(m) => {
+            TapResult::IntervalChanged(m) => {
                 self.display.show_popup(p.render());
-                self.settings.sleep_minutes = m;
+                self.settings.interval_minutes = m;
                 self.settings.save();
-                self.deadline = Instant::now() + self.period();
+                if !self.waiting {
+                    self.schedule_next_change();
+                }
             }
             TapResult::Redraw => self.display.show_popup(p.render()),
             TapResult::LoadRemotes => {
@@ -378,43 +424,63 @@ impl App {
         true
     }
 
-    /// The timer ran out: suspend (with a photo up) or try again.
-    fn on_deadline(&mut self) {
+    /// Time for the next photo, or time to suspend until then.
+    fn on_timer(&mut self) {
         if self.waiting {
-            // Already on its way; nothing to do until it arrives.
-            self.deadline = Instant::now() + self.period();
+            return; // on its way
+        }
+        let now = schedule::now();
+        if now >= self.next_change {
+            log!("Time for the next photo.");
+            self.close_popup();
+            self.request_next();
             return;
         }
-        if self.popup.is_some() {
-            self.close_popup();
+        if cfg!(feature = "desktop") || Instant::now() < self.awake_until {
+            return;
         }
-        if self.shown && cfg!(not(feature = "desktop")) {
-            // Let a download in progress finish first, so the next image can
-            // be shown straight after waking, before Wi-Fi is back.
-            let overdue = Instant::now().saturating_duration_since(self.deadline);
-            if self.loader.is_fetching(&self.settings.source) && overdue < MAX_SLEEP_HOLD {
-                return;
+        // Let a download in progress (or a retry of a failed one) finish
+        // first, so the next photo can be shown straight after waking,
+        // before Wi-Fi is back.
+        let preparing = self.loader.is_fetching(&self.settings.source) || self.retry_at.is_some();
+        let held = self.hold_since.get_or_insert_with(Instant::now).elapsed();
+        if preparing && held < MAX_SLEEP_HOLD {
+            return;
+        }
+        let secs = self.next_change - now;
+        if secs < MIN_SUSPEND_SECS {
+            return; // so soon it's not worth it; just wait
+        }
+        self.hold_since = None;
+        self.close_popup();
+        log!(
+            "Suspending until {} ({} min).",
+            schedule::local_hhmm(self.next_change),
+            secs / 60
+        );
+        match sleep::hibernate(secs as u64) {
+            Ok(()) => {
+                log!("Woke up at {}.", schedule::local_hhmm(schedule::now()));
+                if schedule::now() + WAKE_SLACK_SECS < self.next_change {
+                    // Woken early (power button): the user may want to use it.
+                    self.awake_until = Instant::now() + AWAKE_AFTER_TAP;
+                }
             }
-            log!("Hibernating for {} minutes.", self.settings.sleep_minutes);
-            if let Err(e) = sleep::hibernate(self.settings.sleep_minutes) {
-                log!("WARNING suspend failed ({e}) — showing the next image instead");
+            Err(e) => {
+                log!("WARNING suspend failed ({e}); staying awake");
+                self.awake_until = Instant::now() + Duration::from_secs(secs as u64);
             }
         }
-        self.request_next();
-        self.deadline = Instant::now() + self.period();
     }
 
-    /// How long to wait for input before checking on background work.
+    /// How long to wait for input before checking again.
     fn tick(&self) -> Duration {
         let working = self.loader.is_fetching(&self.settings.source) || self.listings > 0;
-        let max = if working {
+        if working {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)
-        };
-        self.deadline
-            .saturating_duration_since(Instant::now())
-            .clamp(Duration::from_millis(50), max)
+        }
     }
 }
 
@@ -430,6 +496,18 @@ fn main() {
     log!("rclone: {}", rclone::describe_binary());
     let settings = Settings::load();
     log!("Image source: {}", settings.source.path());
+    let now = schedule::now();
+    log!(
+        "Local time {} (UTC{:+}h, TZ={:?}); new photo every {}, quiet hours {}",
+        schedule::local_hhmm(now),
+        schedule::local_offset(now) as f64 / 3600.0,
+        std::env::var("TZ").unwrap_or_default(),
+        ui::interval_label(settings.interval_minutes),
+        settings
+            .quiet
+            .map_or("off".to_string(), |(a, b)| format!("{a:02}:00–{b:02}:00")),
+    );
+    log_xochitl_sleep_settings();
 
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -453,8 +531,9 @@ fn main() {
         listed_rx,
         listings: 0,
         waiting: true,
-        shown: false,
-        deadline: Instant::now() + RETRY_DELAY,
+        next_change: i64::MAX,
+        awake_until: Instant::now() + AWAKE_AFTER_TAP,
+        hold_since: None,
         retry_at: None,
     };
 
@@ -474,9 +553,7 @@ fn main() {
                 }
             }
         }
-        if Instant::now() >= app.deadline {
-            app.on_deadline();
-        }
+        app.on_timer();
     }
     log!("Closing app.");
 }

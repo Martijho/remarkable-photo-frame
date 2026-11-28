@@ -617,6 +617,7 @@ dependencies = [
  "ab_glyph",
  "dotenvy",
  "image",
+ "libc",
  "memmap2",
  "minifb",
  "nix 0.29.0",

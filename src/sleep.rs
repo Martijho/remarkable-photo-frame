@@ -1,4 +1,4 @@
-//! Suspend the reMarkable 2 to RAM and wake after N minutes.
+//! Suspend the reMarkable 2 to RAM and wake after N seconds.
 //!
 //! Does what `rtcwake -m mem` does, directly through sysfs (the stock firmware
 //! has no rtcwake binary): arm the RTC wake alarm, then write "mem" to
@@ -11,9 +11,9 @@ use std::path::Path;
 const WAKEALARM: &str = "/sys/class/rtc/rtc0/wakealarm";
 const POWER_STATE: &str = "/sys/power/state";
 
-/// The wakealarm value for "N minutes from now" (kernel accepts a `+` offset).
-pub fn wakealarm_value(minutes: u32) -> String {
-    format!("+{}", u64::from(minutes) * 60)
+/// The wakealarm value for "N seconds from now" (kernel accepts a `+` offset).
+pub fn wakealarm_value(secs: u64) -> String {
+    format!("+{secs}")
 }
 
 fn write(path: &str, value: &str) -> io::Result<()> {
@@ -21,14 +21,13 @@ fn write(path: &str, value: &str) -> io::Result<()> {
 }
 
 /// Suspend to RAM; returns once the RTC has woken the device.
-pub fn hibernate(minutes: u32) -> io::Result<()> {
+pub fn hibernate(secs: u64) -> io::Result<()> {
     if !Path::new(WAKEALARM).exists() {
         return Err(io::Error::other(format!("{WAKEALARM} not found")));
     }
-    crate::log!("Sleeping for {minutes} minutes…");
     // Clear any previous alarm first; the kernel refuses to overwrite an armed one.
     write(WAKEALARM, "0")?;
-    write(WAKEALARM, &wakealarm_value(minutes))?;
+    write(WAKEALARM, &wakealarm_value(secs))?;
     write(POWER_STATE, "mem")?;
     crate::log!("Woke up.");
     Ok(())
@@ -40,6 +39,6 @@ mod tests {
 
     #[test]
     fn wakealarm_in_seconds() {
-        assert_eq!(wakealarm_value(10), "+600");
+        assert_eq!(wakealarm_value(600), "+600");
     }
 }

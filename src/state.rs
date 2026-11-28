@@ -1,4 +1,4 @@
-//! Settings changed from the popup (source, sleep time), saved across restarts.
+//! Settings changed from the popup (source, photo interval), saved across restarts.
 //!
 //! Stored as `key=value` lines in `rmjcd.state` next to the binary (or
 //! `$RMJCD_STATE`). Saved values override the `.env` defaults.
@@ -11,7 +11,7 @@ use crate::rclone::Source;
 pub struct State {
     pub remote: Option<String>,
     pub folder: Option<String>,
-    pub sleep_minutes: Option<u32>,
+    pub interval_minutes: Option<u32>,
 }
 
 impl State {
@@ -24,7 +24,7 @@ impl State {
             match k.trim() {
                 "remote" => s.remote = Some(v.to_string()),
                 "folder" => s.folder = Some(v.to_string()),
-                "sleep_minutes" => s.sleep_minutes = v.trim().parse().ok(),
+                "interval_minutes" => s.interval_minutes = v.trim().parse().ok(),
                 _ => {}
             }
         }
@@ -39,17 +39,17 @@ impl State {
         if let Some(f) = &self.folder {
             out += &format!("folder={f}\n");
         }
-        if let Some(m) = self.sleep_minutes {
-            out += &format!("sleep_minutes={m}\n");
+        if let Some(m) = self.interval_minutes {
+            out += &format!("interval_minutes={m}\n");
         }
         out
     }
 
-    pub fn from_settings(src: &Source, sleep_minutes: u32) -> Self {
+    pub fn from_settings(src: &Source, interval_minutes: u32) -> Self {
         Self {
             remote: Some(src.remote.clone()),
             folder: Some(src.folder.clone()),
-            sleep_minutes: Some(sleep_minutes),
+            interval_minutes: Some(interval_minutes),
         }
     }
 }
@@ -95,8 +95,8 @@ mod tests {
 
     #[test]
     fn ignores_junk() {
-        let s = State::parse("nonsense\nsleep_minutes=abc\nfolder=\n");
-        assert_eq!(s.sleep_minutes, None);
+        let s = State::parse("nonsense\ninterval_minutes=abc\nfolder=\n");
+        assert_eq!(s.interval_minutes, None);
         assert_eq!(s.folder.as_deref(), Some(""));
     }
 }

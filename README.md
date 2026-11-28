@@ -1,11 +1,11 @@
 # rmjcd — reMarkable 2 cloud photo slideshow
 
 An app for the [reMarkable 2](https://remarkable.com) that turns the tablet into
-a photo frame: it shows a random photo from a cloud folder fullscreen, lets the
-tablet sleep, wakes up and shows the next one.
+a photo frame: it shows a random photo from a cloud folder fullscreen and
+changes it every hour (not at night), keeping the tablet asleep in between.
 
 ```
-rclone remote folder → random photo → e-ink processing → fullscreen → sleep N min → repeat
+rclone remote folder → random photo → e-ink processing → fullscreen → sleep until the next hour → repeat
 ```
 
 Any storage [rclone](https://rclone.org) supports works as a source:
@@ -40,8 +40,8 @@ In **Options**:
 - **Source** — tap to pick an rclone remote, then browse its folders and tap
   **Use this folder**. Jottacloud remotes are listed once per mountpoint
   (Archive, Sync, Shared).
-- **Sleep** — how long each photo stays up before the tablet suspends
-  (5–60 minutes).
+- **Every** — how often the photo changes (15 minutes to 4 hours; default
+  1 hour). Changes line up with the clock: hourly means 07:00, 08:00, …
 - **Next Image** / **Close App**.
 
 Tap outside the popup to close it. Your choices are saved and kept across restarts.
@@ -61,10 +61,15 @@ Tap outside the popup to close it. Your choices are saved and kept across restar
 3. As soon as a photo is shown, the **next one is downloaded and prepared in
    the background**, so tapping *next* is instant. Downloaded files are deleted
    right after processing.
-4. After the sleep time, the tablet suspends for the same number of minutes
-   (via the kernel's RTC wake alarm), wakes up and shows the prepared photo
-   straight away — without waiting for Wi-Fi to reconnect — then starts
-   preparing the one after.
+4. Once the next photo is prepared, the tablet suspends until the next
+   change (via the kernel's RTC wake alarm), wakes up, shows the prepared
+   photo straight away — without waiting for Wi-Fi to reconnect — and starts
+   preparing the one after. Between changes the tablet is asleep with the
+   photo on screen (e-ink keeps it without power), so a charge lasts long.
+5. **Quiet hours** (default 00:00–06:00): no changes at night. The last photo
+   of the evening stays up and the tablet sleeps until 06:00.
+6. After you tap the screen, the app stays awake for 2 minutes so you can use
+   it, then goes back to sleep.
 
 The screen always responds to taps, even while something downloads. When you
 are waiting for something (a photo or a folder listing), a **spinner circle**
@@ -83,7 +88,7 @@ Everything lives in `/home/root/xovi/exthome/appload/rmjcd/`:
 | `rmjcd` | The app |
 | `external.manifest.json`, `icon.png` | Tell AppLoad how to show and start it |
 | `.env` | Optional default settings (see [Configuration](#configuration)) |
-| `rmjcd.state` | Source and sleep time picked in the app (wins over `.env`) |
+| `rmjcd.state` | Source and interval picked in the app (wins over `.env`) |
 | `rmjcd.log` | Log of the current run (`rmjcd.log.old`: the previous run) |
 
 Credentials are not stored by the app; they live in rclone's config,
@@ -256,7 +261,7 @@ If it's not listed, reload AppLoad's app list. Tap the middle of the screen →
 | **Tablet restarted** | AppLoad is gone from the menu (you may see the built-in *Imported files / Google Drive* page instead). Start xovi again: `~/xovi/start` **(tablet)**, or triple-press the power button if tripletap is installed. Then start the app from AppLoad. Settings and remotes are kept. |
 | **reMarkable OS updated** | Check support first: `vellum check-os <new version>`. Then `vellum update && vellum upgrade`, `~/xovi/rebuild_hashtable`, `~/xovi/start`. rclone in `~/bin`, its config and the app survive updates. |
 | **Updated the app code** | `./deploy.sh` from the PC (works while the app runs), then close and start the app again. |
-| **Change source or sleep time** | In the app's Options popup. |
+| **Change source or interval** | In the app's Options popup. |
 | **See what it's doing** | `tail -n 50 /home/root/xovi/exthome/appload/rmjcd/rmjcd.log` **(tablet)** |
 | **Close the app** | Tap the middle → **Close App**. |
 
@@ -284,6 +289,17 @@ rclone lsf "jotta,mountpoint=Archive:YourFolder" --files-only | head -n 5
 - `dial tcp`, `lookup …` or `network is unreachable`: no network. Check the
   tablet's Wi-Fi; the app retries by itself.
 
+**The reMarkable's own sleep screen replaces the photo** — the stock
+software (xochitl) has its own idle timer, which counts only time the tablet
+is awake. The app now keeps awake time short (a minute or so per photo), so
+this should be rare. If it still happens, look at the `xochitl.conf:` lines
+near the top of `rmjcd.log` (the stock sleep settings) and turn auto-sleep off
+or up in the tablet's Settings.
+
+**Photos change at the wrong hours** — the startup log line `Local time …`
+shows what time the tablet thinks it is. If it's off, set `TZ` in `.env`
+(see [Configuration](#configuration)) and redeploy.
+
 **AppLoad isn't in the menu** — xovi isn't running (it stops on every reboot):
 `~/xovi/start`.
 
@@ -306,7 +322,9 @@ the repo; see `.env.example`). Choices made in the app's popup are saved to
 |---|---|---|
 | `JOTTA_REMOTE` | `jotta` | rclone remote to start with (any provider, e.g. `gdrive`, or `jotta,mountpoint=Archive`) |
 | `JOTTA_FOLDER` | *(root)* | Folder inside that remote |
-| `SLEEP_MINUTES` | `10` | Minutes a photo stays up before the tablet sleeps |
+| `INTERVAL_MINUTES` | `60` | Minutes between photo changes, aligned to the clock |
+| `QUIET_HOURS` | `0-6` | Local hours with no changes (`22-7` wraps; `off` disables) |
+| `TZ` | system | Time zone, e.g. `CET-1CEST,M3.5.0,M10.5.0/3` for Central Europe |
 | `RCLONE_BIN` | `~/bin/rclone`, else `rclone` on PATH | rclone binary to use |
 | `DITHER` | `on` | Dither to the panel's gray levels |
 | `GRAY_LEVELS` | `16` | Gray levels to dither to |
@@ -317,7 +335,7 @@ the repo; see `.env.example`). Choices made in the app's popup are saved to
 ## Run it on your PC
 
 The same app in a window — handy for trying sources and the menu. Clicks are
-taps; there is no suspend, it moves straight to the next image. Uses the rclone
+taps; there is no suspend, it just waits for the next change. Uses the rclone
 installed on your PC and its remotes.
 
 ```sh
