@@ -1,0 +1,9 @@
+{
+  "name": "Photo Slideshow",
+  "application": "rmjcd",
+  "qtfb": true,
+  "environment": {
+    "PATH": "/home/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "RCLONE_CONFIG": "/home/root/.config/rclone/rclone.conf"
+  }
+}

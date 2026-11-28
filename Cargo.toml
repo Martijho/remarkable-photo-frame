@@ -1,0 +1,34 @@
+[package]
+name = "rmjcd"
+version = "0.1.0"
+edition = "2021"
+description = "reMarkable 2 Jottacloud image slideshow"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+ab_glyph = "0.2"
+memmap2 = "0.9"
+nix = { version = "0.29", features = ["socket", "uio", "poll"] }
+signal-hook = "0.3"
+dotenvy = "0.15"
+minifb = { version = "0.28", optional = true }
+
+[features]
+# Run on a PC in a window instead of on the reMarkable: cargo run --features desktop
+desktop = ["dep:minifb"]
+
+# Image decoding/scaling is painfully slow unoptimised (seconds per photo), and
+# the generic image code is compiled into this crate, so optimise debug builds
+# (`cargo run --features desktop`) too.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+strip = true
+# Speed over size: decoding, scaling and dithering run on a slow ARM core.
+opt-level = 3
+lto = true
+codegen-units = 1

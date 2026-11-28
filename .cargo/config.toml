@@ -1,0 +1,5 @@
+# Cross-compile for the reMarkable 2 (32-bit ARM) as a fully static musl binary.
+# rust-lld ships with rustup, so no system ARM toolchain is needed.
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]

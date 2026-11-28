@@ -7,26 +7,28 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.9", "3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
+          targets: armv7-unknown-linux-musleabihf
+          components: clippy, rustfmt
 
-      - name: Set up Python ${{ matrix.python-version }}
-        run: uv python pin ${{ matrix.python-version }}
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Install dependencies
-        run: uv sync --group dev
+      - name: Format check
+        run: cargo fmt --check
 
       - name: Lint
-        run: uv run ruff check src/ tests/
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Tests
-        run: uv run pytest tests/ -v
+        run: cargo test
+
+      - name: Cross-compile for reMarkable 2
+        run: cargo build --release --target armv7-unknown-linux-musleabihf
+
+      - name: Binary size
+        run: ls -lh target/armv7-unknown-linux-musleabihf/release/rmjcd

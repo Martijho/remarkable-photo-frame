@@ -1,11 +1,7 @@
 .env
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-dist/
-build/
-.venv/
-venv/
-.pytest_cache/
-.ruff_cache/
+target/
+rmjcd.state
+rmjcd.log
+rmjcd.log.old
+# Personal notes with passwords/tokens
+NOTE.md

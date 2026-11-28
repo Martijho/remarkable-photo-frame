@@ -5,75 +5,61 @@
 ```bash
 git clone <repo>
 cd rmjcd
-uv sync --group dev
+rustup target add armv7-unknown-linux-musleabihf
+cargo test
 ```
 
-This creates a `.venv` and installs all dependencies (including dev tools) locked to `uv.lock`.
-
-## Running tests
+## Tests and linting
 
 ```bash
-uv run pytest tests/ -v
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo clippy --features desktop --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-All tests mock external dependencies (rclone, rtcwake, qtfb socket) so no device or Jottacloud account is needed.
+Unit tests live in `#[cfg(test)]` blocks in each module and cover the pure
+logic (qtfb message layouts, popup navigation and hit-testing, image fitting,
+RGB565, rclone output parsing, the state file), so no device or cloud account
+is needed.
 
-## Linting
+To look at the popup after layout changes, render it to PNGs:
 
 ```bash
-uv run ruff check src/ tests/
+RMJCD_SNAPSHOT_DIR=/tmp/snap cargo test snapshot -- --ignored   # popup + dithering PNGs
 ```
 
-Fix issues automatically:
+## Building
 
 ```bash
-uv run ruff check --fix src/ tests/
+cargo build --release --target armv7-unknown-linux-musleabihf   # tablet
+cargo run --features desktop                                     # PC window
 ```
 
 ## Project structure
 
 ```
-src/rmjcd/
-  main.py        — entry point and main loop
-  display.py     — reMarkable 2 screen via qtfb socket
-  input.py       — raw Linux touch event reader
-  ui.py          — popup overlay UI (PIL)
-  jottacloud.py  — rclone wrapper for Jottacloud
-  sleep.py       — rtcwake hibernate/wake wrapper
-tests/           — unit tests (all mocked)
-deploy.sh        — rsync helper to push to device
-.env.example     — config template
+src/
+  main.rs        — entry point, settings, main loop
+  display.rs     — Screen trait, image fitting, qtfb screen (tablet)
+  qtfb.rs        — AppLoad qtfb wire format
+  desktop.rs     — PC window screen (--features desktop)
+  ui.rs          — popup: options, source picker, folder browser
+  rclone.rs      — remotes, folders and images via rclone
+  loader.rs      — picks the next image, prefetches it in the background
+  eink.rs        — grayscale, contrast and dithering for the e-ink panel
+  state.rs       — choices saved across restarts
+  sleep.rs       — suspend + RTC wake alarm via sysfs
+appload/         — AppLoad manifest and icon
+testdata/        — test images (EXIF-rotated JPEG)
+assets/          — embedded font and its license
+deploy.sh        — build and install on the tablet
+.env.example     — default settings template
 ```
 
 ## Submitting changes
 
 1. Fork the repo and create a branch
 2. Make your changes with tests
-3. Ensure `uv run pytest` and `uv run ruff check` both pass
+3. Ensure tests, clippy (both builds) and `cargo fmt --check` pass
 4. Open a pull request
-
-## Updating dependencies
-
-```bash
-uv add <package>          # add a runtime dep
-uv add --group dev <pkg>  # add a dev dep
-uv lock                   # regenerate uv.lock
-```
-
-Commit `uv.lock` alongside any dependency changes.
-
-## On-device testing
-
-Deploy to a reMarkable 2:
-
-```bash
-./deploy.sh
-```
-
-Then SSH in and run with verbose logging:
-
-```bash
-ssh root@10.11.99.1
-cd /home/root/rmjcd && source .env
-PYTHONUNBUFFERED=1 python3 -m rmjcd.main
-```
