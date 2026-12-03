@@ -30,6 +30,8 @@ use crate::shapes::Shapes;
 const LIST_TTL: Duration = Duration::from_secs(10 * 60);
 /// Failed files to try before giving up (some may fail to download or decode).
 const ATTEMPTS: usize = 3;
+/// How long a fetch waits for the network to come up (after waking).
+const NET_WAIT: Duration = Duration::from_secs(60);
 /// Landscape photos to download and pass over, looking for a portrait one,
 /// before settling for (the first of) them.
 const PORTRAIT_TRIES: usize = 4;
@@ -198,6 +200,8 @@ fn fetch(
     eink: eink::Options,
     shapes: &Shapes,
 ) -> Result<Fetched, String> {
+    // Right after waking, Wi-Fi is still reconnecting.
+    crate::net::wait_online(NET_WAIT);
     let list = match list {
         Some(l) => l,
         None => rclone::list_images(src).map_err(|e| format!("Could not list images:\n{e}"))?,

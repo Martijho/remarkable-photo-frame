@@ -315,6 +315,15 @@ wakes up for the next photo. Look for `Sleep screen now shows the photo.` in
 Settings (the `xochitl.conf:` lines near the top of the log show the current
 values).
 
+**No network after the tablet has slept** (`lookup … i/o timeout` in the
+log) — the rM2's Wi-Fi chip doesn't survive a suspend unless its driver is
+unbound first. The app runs the system's own sleep hooks
+(`/lib/systemd/system-sleep/sleep-wifi.sh`) around each suspend, as the stock
+software does (look for `Sleep hook … ok` in the log). After waking it
+waits up to a minute for Wi-Fi before calling rclone. To repair a dead Wi-Fi
+by hand without rebooting:
+`/lib/systemd/system-sleep/sleep-wifi.sh pre; /lib/systemd/system-sleep/sleep-wifi.sh post`.
+
 **Photos change at the wrong hours** — the startup log line `Local time …`
 shows what time the tablet thinks it is. If it's off, set `TZ` in `.env`
 (see [Configuration](#configuration)) and redeploy.

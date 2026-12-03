@@ -26,6 +26,7 @@ mod desktop;
 mod display;
 mod eink;
 mod loader;
+mod net;
 #[cfg(not(feature = "desktop"))]
 mod qtfb;
 mod rclone;
@@ -54,8 +55,9 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
 /// After a failed background download, try again this soon.
 const PREFETCH_RETRY: Duration = Duration::from_secs(30);
 /// How long suspending may wait for a download in progress to finish, so the
-/// next image is ready (no network needed) when the tablet wakes.
-const MAX_SLEEP_HOLD: Duration = Duration::from_secs(120);
+/// next image is ready (no network needed) when the tablet wakes. Covers
+/// Wi-Fi reconnecting after a wake-up (~20 s, up to a minute) plus downloads.
+const MAX_SLEEP_HOLD: Duration = Duration::from_secs(180);
 /// Stay awake this long after a tap, so the app can be used.
 const AWAKE_AFTER_TAP: Duration = Duration::from_secs(120);
 /// Don't suspend for less than this; just wait.
