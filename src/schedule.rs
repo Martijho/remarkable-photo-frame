@@ -11,8 +11,9 @@ const DAY: i64 = 24 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
-    /// Minutes between photos; changes are aligned to local midnight, so 60
-    /// means on the hour.
+    /// Minutes between photos; changes are aligned to the end of the quiet
+    /// hours (local midnight without them), so 60 means on the hour and a
+    /// day means once a day when the quiet hours end.
     pub interval_minutes: u32,
     /// No changes from `start` o'clock until `end` o'clock (local; may wrap
     /// past midnight, e.g. 22–7).
@@ -60,11 +61,13 @@ impl Schedule {
     }
 
     /// When the photo shown at `now` should be replaced: the next multiple
-    /// of the interval after `now` (local time), outside quiet hours.
+    /// of the interval after `now` (local time, counted from the end of the
+    /// quiet hours), outside quiet hours.
     pub fn next_change(&self, now: i64, offset: impl Fn(i64) -> i64 + Copy) -> i64 {
         let step = i64::from(self.interval_minutes.max(1)) * 60;
+        let anchor = self.quiet.map_or(0, |(_, end)| i64::from(end) * 3600);
         let off = offset(now);
-        let next_local = ((now + off).div_euclid(step) + 1) * step;
+        let next_local = ((now + off - anchor).div_euclid(step) + 1) * step + anchor;
         self.first_allowed(next_local - off, offset)
     }
 
@@ -166,6 +169,33 @@ mod tests {
         // Half-hour zone: local hours fall on :30 UTC.
         let ist = |_| 5 * 3600 + 1800;
         assert_eq!(hourly().next_change(at(10, 15), ist), at(10, 30));
+    }
+
+    #[test]
+    fn once_a_day_at_end_of_quiet_hours() {
+        let s = Schedule {
+            interval_minutes: 24 * 60,
+            quiet: Some((0, 6)),
+        };
+        assert_eq!(s.next_change(at(6, 0), UTC), at(30, 0));
+        assert_eq!(s.next_change(at(14, 30), UTC), at(30, 0));
+        assert_eq!(s.next_change(at(23, 59), UTC), at(30, 0));
+        // Shown (by a tap) during the night: still changes at 06:00.
+        assert_eq!(s.next_change(at(3, 0), UTC), at(6, 0));
+        assert_eq!(s.next_change(at(5, 59), UTC), at(6, 0));
+        // Local time: 06:00 CET is 05:00 UTC.
+        assert_eq!(s.next_change(at(12, 0), |_| 3600), at(29, 0));
+    }
+
+    #[test]
+    fn four_hourly_counts_from_end_of_quiet_hours() {
+        let s = Schedule {
+            interval_minutes: 240,
+            quiet: Some((0, 6)),
+        };
+        assert_eq!(s.next_change(at(6, 0), UTC), at(10, 0));
+        assert_eq!(s.next_change(at(21, 0), UTC), at(22, 0));
+        assert_eq!(s.next_change(at(22, 0), UTC), at(30, 0));
     }
 
     #[test]

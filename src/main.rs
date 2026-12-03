@@ -30,7 +30,9 @@ mod loader;
 mod qtfb;
 mod rclone;
 mod schedule;
+mod shapes;
 mod sleep;
+mod sleepscreen;
 mod state;
 mod ui;
 
@@ -44,8 +46,11 @@ use display::{Display, Input};
 use rclone::Source;
 use ui::{Popup, TapResult};
 
-/// After an error screen, try again this soon.
+/// After a failed photo change, try again this soon; the delay doubles with
+/// each failure in a row (each retry wakes the tablet), up to
+/// `MAX_RETRY_DELAY`.
 const RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
 /// After a failed background download, try again this soon.
 const PREFETCH_RETRY: Duration = Duration::from_secs(30);
 /// How long suspending may wait for a download in progress to finish, so the
@@ -186,7 +191,7 @@ impl Settings {
             },
             interval_minutes: saved
                 .interval_minutes
-                .unwrap_or_else(|| env_num("INTERVAL_MINUTES", 60))
+                .unwrap_or_else(|| env_num("INTERVAL_MINUTES", ui::DAY_MINUTES))
                 .max(1),
             quiet,
         }
@@ -257,16 +262,62 @@ struct App {
     hold_since: Option<Instant>,
     /// Don't start another download before this (after a failure).
     retry_at: Option<Instant>,
+    /// The next image was asked for by a tap (show errors), not the schedule.
+    user_asked: bool,
+    /// A photo (not a message) is on screen.
+    photo_shown: bool,
+    /// Failed photo changes in a row, for the retry back-off.
+    failures: u32,
+    /// Keeps xochitl's sleep screen showing the current photo.
+    sleep_screen: Option<sleepscreen::SleepScreen>,
 }
 
 impl App {
     fn schedule_next_change(&mut self) {
         let now = schedule::now();
-        self.next_change = self
+        let next = self
             .settings
             .schedule()
             .next_change(now, schedule::local_offset);
+        self.set_next_change(next);
         log!("Next photo at {}.", schedule::local_hhmm(self.next_change));
+    }
+
+    /// Change the photo at `t`, and have the RTC wake the tablet then even if
+    /// xochitl suspends it in the meantime.
+    fn set_next_change(&mut self, t: i64) {
+        self.next_change = t;
+        if cfg!(feature = "desktop") {
+            return;
+        }
+        let secs = (t - schedule::now()).max(1) as u64;
+        if let Err(e) = sleep::arm_wakealarm(secs) {
+            log!("WARNING could not set wake alarm: {e}");
+        }
+    }
+
+    /// Put a new photo on screen (and on the sleep screen). A photo picked by
+    /// a tap doesn't move the scheduled change (e.g. tomorrow 06:00).
+    fn show_photo(&mut self, frame: image::RgbImage, by_tap: bool) {
+        if let Some(s) = self.sleep_screen.as_mut() {
+            self.display.show_frame(frame.clone());
+            s.set(&frame);
+        } else {
+            self.display.show_frame(frame);
+        }
+        self.photo_shown = true;
+        self.waiting = false;
+        self.user_asked = false;
+        self.failures = 0;
+        let scheduled = self.next_change != i64::MAX && self.next_change > schedule::now();
+        if by_tap && scheduled {
+            log!(
+                "Next photo still at {}.",
+                schedule::local_hhmm(self.next_change)
+            );
+        } else {
+            self.schedule_next_change();
+        }
     }
 
     /// Pick up finished downloads and listings.
@@ -274,17 +325,34 @@ impl App {
         if let Some(msg) = self.loader.poll(&self.settings.source) {
             log!("WARNING {}", msg.replace('\n', " "));
             if self.waiting {
-                // The user is waiting for it: say what went wrong.
                 self.waiting = false;
-                self.display.show_message(&format!(
-                    "{msg}\n\nTap the screen to change the source.\nRetrying in a minute."
-                ));
-                self.next_change = self.settings.schedule().retry(
+                let delay = (RETRY_DELAY * 2u32.saturating_pow(self.failures)).min(MAX_RETRY_DELAY);
+                self.failures = self.failures.saturating_add(1);
+                if self.user_asked || !self.photo_shown {
+                    // Someone is looking: say what went wrong.
+                    self.photo_shown = false;
+                    self.display.show_message(&format!(
+                        "{msg}\n\nTap the screen to change the source.\nRetrying in {}.",
+                        ui::interval_label((delay.as_secs() / 60) as u32)
+                    ));
+                }
+                // Otherwise keep the current photo up and quietly try later.
+                self.user_asked = false;
+                let retry = self.settings.schedule().retry(
                     schedule::now(),
-                    RETRY_DELAY.as_secs() as i64,
+                    delay.as_secs() as i64,
                     schedule::local_offset,
                 );
-                self.retry_at = Some(Instant::now() + RETRY_DELAY);
+                // A failed tap never pushes back the scheduled change.
+                let pending = self.next_change > schedule::now();
+                let retry = if pending {
+                    retry.min(self.next_change)
+                } else {
+                    retry
+                };
+                self.set_next_change(retry);
+                log!("Retrying at {}.", schedule::local_hhmm(retry));
+                self.retry_at = Some(Instant::now() + delay);
             } else {
                 // A background download for later: just try again soon.
                 self.retry_at = Some(Instant::now() + PREFETCH_RETRY);
@@ -314,9 +382,8 @@ impl App {
             return;
         }
         if let Some(frame) = self.loader.next(&self.settings.source) {
-            self.display.show_frame(frame);
-            self.waiting = false;
-            self.schedule_next_change();
+            let by_tap = self.user_asked;
+            self.show_photo(frame, by_tap);
         }
     }
 
@@ -361,13 +428,10 @@ impl App {
                 Some(ui::Edge::Next) => {
                     log!("Next image.");
                     self.request_next();
+                    self.user_asked = true;
                 }
                 Some(ui::Edge::Previous) => match self.loader.previous() {
-                    Some(frame) => {
-                        self.display.show_frame(frame);
-                        self.waiting = false;
-                        self.schedule_next_change();
-                    }
+                    Some(frame) => self.show_photo(frame, true),
                     None => log!("No earlier image to go back to."),
                 },
                 None => {
@@ -385,6 +449,7 @@ impl App {
                 self.close_popup();
                 log!("Next image.");
                 self.request_next();
+                self.user_asked = true;
             }
             TapResult::Quit => return false,
             TapResult::IntervalChanged(m) => {
@@ -419,6 +484,7 @@ impl App {
                 self.settings.save();
                 self.close_popup();
                 self.request_next();
+                self.user_asked = true;
             }
         }
         true
@@ -461,6 +527,8 @@ impl App {
         match sleep::hibernate(secs as u64) {
             Ok(()) => {
                 log!("Woke up at {}.", schedule::local_hhmm(schedule::now()));
+                // The alarm is used up (or still set, if woken early): set it again.
+                self.set_next_change(self.next_change);
                 if schedule::now() + WAKE_SLACK_SECS < self.next_change {
                     // Woken early (power button): the user may want to use it.
                     self.awake_until = Instant::now() + AWAKE_AFTER_TAP;
@@ -535,6 +603,10 @@ fn main() {
         awake_until: Instant::now() + AWAKE_AFTER_TAP,
         hold_since: None,
         retry_at: None,
+        user_asked: false,
+        photo_shown: false,
+        failures: 0,
+        sleep_screen: sleepscreen::SleepScreen::new(env_bool("SLEEP_SCREEN", true)),
     };
 
     'run: while !stop.load(Ordering::Relaxed) {

@@ -5,7 +5,14 @@
 //! fetched on a background thread, and "next" just swaps it in. Nothing here
 //! blocks the caller: results are collected with [`Loader::poll`]. The folder
 //! listing is cached too.
+//!
+//! The tablet stands upright, so portrait photos are preferred: a downloaded
+//! photo that turns out to be landscape (seen from its header, before the
+//! costly decode) is remembered and passed over for another, up to a few
+//! times. A landscape photo is shown — center-cropped — only when no portrait
+//! one turns up.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,11 +24,15 @@ use image::{GrayImage, Luma, RgbImage};
 use crate::display;
 use crate::eink;
 use crate::rclone::{self, Source};
+use crate::shapes::Shapes;
 
 /// Re-list the folder after this long, to pick up new photos.
 const LIST_TTL: Duration = Duration::from_secs(10 * 60);
-/// Files to try before giving up (some may fail to download or decode).
+/// Failed files to try before giving up (some may fail to download or decode).
 const ATTEMPTS: usize = 3;
+/// Landscape photos to download and pass over, looking for a portrait one,
+/// before settling for (the first of) them.
+const PORTRAIT_TRIES: usize = 4;
 
 pub struct Fetched {
     frame: RgbImage,
@@ -121,6 +132,7 @@ pub struct Loader {
     current: Option<String>,
     eink: eink::Options,
     history: History,
+    shapes: Shapes,
 }
 
 fn random_u64() -> u64 {
@@ -135,20 +147,29 @@ fn random_u64() -> u64 {
         })
 }
 
-/// A random index into `names`, avoiding `avoid` when there's a choice.
-pub fn pick(names: &[String], avoid: Option<&str>, rand: u64) -> usize {
-    let skip = avoid.and_then(|a| names.iter().position(|n| n == a));
-    match skip {
-        Some(s) if names.len() > 1 => {
-            let i = (rand % (names.len() as u64 - 1)) as usize;
-            if i >= s {
-                i + 1
-            } else {
-                i
-            }
+/// The next file to try: a random one not tried yet — when `prefer_portrait`,
+/// one not known to be landscape if any are left. The `bool` says whether it
+/// came from those (so it may well be portrait).
+pub fn pick_next(
+    names: &[String],
+    tried: &HashSet<String>,
+    known_landscape: impl Fn(&str) -> bool,
+    prefer_portrait: bool,
+    rand: u64,
+) -> Option<(String, bool)> {
+    let fresh: Vec<&String> = names.iter().filter(|n| !tried.contains(*n)).collect();
+    let choose = |pool: &[&String]| pool[(rand % pool.len() as u64) as usize].clone();
+    if prefer_portrait {
+        let good: Vec<&String> = fresh
+            .iter()
+            .copied()
+            .filter(|n| !known_landscape(n))
+            .collect();
+        if !good.is_empty() {
+            return Some((choose(&good), true));
         }
-        _ => (rand % names.len().max(1) as u64) as usize,
     }
+    (!fresh.is_empty()).then(|| (choose(&fresh), false))
 }
 
 /// Unique scratch directory per fetch, so a background download never
@@ -162,12 +183,20 @@ fn scratch_dir(base: &Path) -> PathBuf {
     ))
 }
 
+/// Decode, fit to the screen and convert for e-ink.
+fn prepare(name: &str, path: &Path, eink: eink::Options) -> Result<RgbImage, String> {
+    display::load_frame(path)
+        .map(|f| eink::process(&f, eink))
+        .map_err(|e| format!("Could not open image:\n{name}\n{e}"))
+}
+
 fn fetch(
     src: &Source,
     list: Option<Vec<String>>,
     avoid: Option<&str>,
     base: &Path,
     eink: eink::Options,
+    shapes: &Shapes,
 ) -> Result<Fetched, String> {
     let list = match list {
         Some(l) => l,
@@ -176,26 +205,81 @@ fn fetch(
     if list.is_empty() {
         return Err(format!("No images in\n{}", src.label()));
     }
-    let dir = scratch_dir(base);
-    let mut last_err = String::new();
-    let mut avoid = avoid.map(str::to_string);
-    for _ in 0..ATTEMPTS {
-        let name = list[pick(&list, avoid.as_deref(), random_u64())].clone();
-        let result = rclone::download_image(src, &name, &dir)
-            .map_err(|e| format!("Download failed:\n{name}\n{e}"))
-            .and_then(|path| {
-                display::load_frame(&path)
-                    .map(|f| eink::process(&f, eink))
-                    .map_err(|e| format!("Could not open image:\n{name}\n{e}"))
-            });
+    let mut tried = HashSet::new();
+    if let Some(a) = avoid.filter(|_| list.len() > 1) {
+        tried.insert(a.to_string()); // don't show the same one again
+    }
+    let mut last_err = format!("No usable images in\n{}", src.label());
+    let (mut errors, mut skipped) = (0, 0);
+    // The first landscape photo passed over, in case no portrait one turns up.
+    let mut fallback: Option<(String, PathBuf, PathBuf)> = None;
+    let done = |name: String, frame: RgbImage, fallback: Option<(String, PathBuf, PathBuf)>| {
+        if let Some((_, _, dir)) = fallback {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(Fetched {
+            frame,
+            name,
+            list: list.clone(),
+        })
+    };
+    while errors < ATTEMPTS {
+        let prefer_portrait = skipped < PORTRAIT_TRIES;
+        let known = |n: &str| shapes.is_landscape(src, n);
+        let Some((name, maybe_portrait)) =
+            pick_next(&list, &tried, known, prefer_portrait, random_u64())
+        else {
+            break;
+        };
+        if !maybe_portrait && fallback.is_some() {
+            break; // only landscape photos left: use the one we have
+        }
+        tried.insert(name.clone());
+        let dir = scratch_dir(base);
+        let path = match rclone::download_image(src, &name, &dir) {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = format!("Download failed:\n{name}\n{e}");
+                crate::log!("WARNING {}", last_err.replace('\n', " "));
+                let _ = std::fs::remove_dir_all(&dir);
+                errors += 1;
+                continue;
+            }
+        };
+        // A header that can't be read is reported by the decode below.
+        let landscape =
+            display::upright_size(&path).is_ok_and(|(w, h)| display::is_landscape(w, h));
+        if landscape {
+            shapes.mark_landscape(src, &name);
+            if maybe_portrait {
+                skipped += 1;
+                crate::log!("Passing over landscape photo {name}");
+                if fallback.is_none() {
+                    fallback = Some((name, path, dir));
+                } else {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                continue;
+            }
+        }
+        let result = prepare(&name, &path, eink);
         let _ = std::fs::remove_dir_all(&dir);
         match result {
-            Ok(frame) => return Ok(Fetched { frame, name, list }),
+            Ok(frame) => return done(name, frame, fallback),
             Err(e) => {
                 crate::log!("WARNING {}", e.replace('\n', " "));
                 last_err = e;
-                avoid = Some(name);
+                errors += 1;
             }
+        }
+    }
+    if let Some((name, path, dir)) = fallback {
+        crate::log!("No portrait photo found; using landscape {name}");
+        let result = prepare(&name, &path, eink);
+        let _ = std::fs::remove_dir_all(&dir);
+        match result {
+            Ok(frame) => return done(name, frame, None),
+            Err(e) => last_err = e,
         }
     }
     Err(last_err)
@@ -207,6 +291,7 @@ impl Loader {
         Self {
             eink,
             history: History::new(),
+            shapes: Shapes::load(Shapes::default_path()),
             dir: base,
             listing: None,
             ready: None,
@@ -297,8 +382,9 @@ impl Loader {
         let dir = self.dir.clone();
         let eink = self.eink;
         let tx = self.tx.clone();
+        let shapes = self.shapes.clone();
         std::thread::spawn(move || {
-            let result = fetch(&src2, list, avoid.as_deref(), &dir, eink);
+            let result = fetch(&src2, list, avoid.as_deref(), &dir, eink, &shapes);
             let _ = tx.send((src2, result));
         });
         // A fetch for a previous source is simply left to finish and ignored.
@@ -314,17 +400,38 @@ mod tests {
         (0..n).map(|i| format!("{i}.jpg")).collect()
     }
 
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn pick_avoids_current() {
-        let l = names(3);
-        for r in 0..30 {
-            assert_ne!(pick(&l, Some("1.jpg"), r), 1);
-            assert!(pick(&l, Some("1.jpg"), r) < 3);
+    fn pick_skips_tried_and_prefers_unknown_over_landscape() {
+        let l = names(4);
+        let landscape = |n: &str| n == "0.jpg" || n == "1.jpg";
+        for r in 0..40 {
+            let (n, good) = pick_next(&l, &set(&["2.jpg"]), landscape, true, r).unwrap();
+            assert_eq!((n.as_str(), good), ("3.jpg", true));
         }
-        // Every other image is still reachable.
-        let hits: std::collections::HashSet<_> =
-            (0..30).map(|r| pick(&l, Some("1.jpg"), r)).collect();
-        assert_eq!(hits.len(), 2);
+        // Once the portrait-or-unknown ones are tried, landscape ones remain.
+        let (n, good) = pick_next(&l, &set(&["2.jpg", "3.jpg"]), landscape, true, 5).unwrap();
+        assert!(landscape(&n) && !good);
+        // Not preferring portrait: anything not tried.
+        let hits: HashSet<_> = (0..40)
+            .map(|r| {
+                pick_next(&l, &set(&["2.jpg"]), landscape, false, r)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(hits, set(&["0.jpg", "1.jpg", "3.jpg"]));
+        assert!(pick_next(
+            &l,
+            &set(&["0.jpg", "1.jpg", "2.jpg", "3.jpg"]),
+            landscape,
+            true,
+            1
+        )
+        .is_none());
     }
 
     fn frame(v: u8) -> RgbImage {
@@ -373,11 +480,5 @@ mod tests {
         h.set_source(&src("b"));
         assert!(h.back().is_none());
         assert!(h.forward().is_none());
-    }
-
-    #[test]
-    fn pick_single_image_allowed_to_repeat() {
-        assert_eq!(pick(&names(1), Some("0.jpg"), 7), 0);
-        assert!(pick(&names(5), None, 12) < 5);
     }
 }

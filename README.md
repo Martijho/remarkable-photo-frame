@@ -2,10 +2,10 @@
 
 An app for the [reMarkable 2](https://remarkable.com) that turns the tablet into
 a photo frame: it shows a random photo from a cloud folder fullscreen and
-changes it every hour (not at night), keeping the tablet asleep in between.
+changes it once a day (or more often, if you like), keeping the tablet asleep in between.
 
 ```
-rclone remote folder → random photo → e-ink processing → fullscreen → sleep until the next hour → repeat
+rclone remote folder → random photo → e-ink processing → fullscreen → sleep until the next change → repeat
 ```
 
 Any storage [rclone](https://rclone.org) supports works as a source:
@@ -40,9 +40,13 @@ In **Options**:
 - **Source** — tap to pick an rclone remote, then browse its folders and tap
   **Use this folder**. Jottacloud remotes are listed once per mountpoint
   (Archive, Sync, Shared).
-- **Every** — how often the photo changes (15 minutes to 4 hours; default
-  1 hour). Changes line up with the clock: hourly means 07:00, 08:00, …
+- **Every** — how often the photo changes (15 minutes to 4 hours, or 1 day;
+  default 1 day). Changes line up with the clock: hourly means 07:00, 08:00, …;
+  daily means once a day when the quiet hours end (06:00 by default).
 - **Next Image** / **Close App**.
+
+Picking a photo by tapping doesn't move the schedule: with a daily change, a
+new photo still comes at 06:00 the next morning.
 
 Tap outside the popup to close it. Your choices are saved and kept across restarts.
 
@@ -51,10 +55,15 @@ Tap outside the popup to close it. Your choices are saved and kept across restar
 1. On start, the app lists the image files in the chosen folder (top level
    only; `.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.webp` — no `.heic`) and
    downloads a random one with rclone.
+   The tablet stands upright, so **portrait photos are preferred**: if the
+   downloaded photo turns out to be landscape (read from its header, before
+   the slow decode), it is passed over for another — up to 4 times — and
+   remembered in `rmjcd.landscape`, so it isn't downloaded again just to be
+   skipped. A landscape photo is shown only when no portrait one turns up.
 2. The photo is prepared for the screen:
    - turned upright using the orientation the phone stored with it,
-   - rotated 90° if it's landscape, to use the tall screen fully,
-   - center-cropped to fill the whole screen (no black bars),
+   - center-cropped to the screen's 3:4 portrait shape (a landscape photo
+     shows its middle part; nothing is rotated), filling the whole screen,
    - converted to grayscale, contrast-stretched and Floyd–Steinberg dithered
      to the panel's ~16 gray levels, so skies and skin come out as fine grain
      instead of visible bands.
@@ -75,8 +84,10 @@ The screen always responds to taps, even while something downloads. When you
 are waiting for something (a photo or a folder listing), a **spinner circle**
 shows in the top-right corner until the new photo replaces it.
 
-If something fails (no network, empty folder, rclone error), the error is shown
-on screen and the app retries every minute. Network calls give up after about
+If something fails (no network, empty folder, rclone error), the app retries
+after 1 minute, then 2, 4, … up to once an hour, so a missing network doesn't
+keep waking the tablet. If you asked for the photo (a tap), the error is shown
+on screen; a scheduled change that fails just leaves the current photo up. Network calls give up after about
 30 seconds instead of hanging.
 
 ### Files on the tablet
@@ -90,6 +101,8 @@ Everything lives in `/home/root/xovi/exthome/appload/rmjcd/`:
 | `.env` | Optional default settings (see [Configuration](#configuration)) |
 | `rmjcd.state` | Source and interval picked in the app (wins over `.env`) |
 | `rmjcd.log` | Log of the current run (`rmjcd.log.old`: the previous run) |
+| `rmjcd.landscape` | Photos found to be landscape, so they're skipped (delete to forget) |
+| `rmjcd-sleep.png` | The current photo, shown as xochitl's sleep screen while the app runs |
 
 Credentials are not stored by the app; they live in rclone's config,
 `/home/root/.config/rclone/rclone.conf`.
@@ -291,10 +304,16 @@ rclone lsf "jotta,mountpoint=Archive:YourFolder" --files-only | head -n 5
 
 **The reMarkable's own sleep screen replaces the photo** — the stock
 software (xochitl) has its own idle timer, which counts only time the tablet
-is awake. The app now keeps awake time short (a minute or so per photo), so
-this should be rare. If it still happens, look at the `xochitl.conf:` lines
-near the top of `rmjcd.log` (the stock sleep settings) and turn auto-sleep off
-or up in the tablet's Settings.
+is awake, so after enough wake-ups it suspends the tablet itself and draws its
+sleep screen. While the app runs, it bind-mounts the current photo over
+xochitl's sleep image (`/usr/share/remarkable/suspended.png`; gone after a
+reboot, removed when the app closes), so that sleep screen *is* the photo.
+It also keeps the RTC wake alarm set for the next change, so the tablet still
+wakes up for the next photo. Look for `Sleep screen now shows the photo.` in
+`rmjcd.log`. If the sleep image lives elsewhere on your OS version, set
+`SLEEP_SCREEN_PATH`. You can also turn auto-sleep off or up in the tablet's
+Settings (the `xochitl.conf:` lines near the top of the log show the current
+values).
 
 **Photos change at the wrong hours** — the startup log line `Local time …`
 shows what time the tablet thinks it is. If it's off, set `TZ` in `.env`
@@ -322,13 +341,15 @@ the repo; see `.env.example`). Choices made in the app's popup are saved to
 |---|---|---|
 | `JOTTA_REMOTE` | `jotta` | rclone remote to start with (any provider, e.g. `gdrive`, or `jotta,mountpoint=Archive`) |
 | `JOTTA_FOLDER` | *(root)* | Folder inside that remote |
-| `INTERVAL_MINUTES` | `60` | Minutes between photo changes, aligned to the clock |
+| `INTERVAL_MINUTES` | `1440` | Minutes between photo changes, aligned to the clock (`1440` = once a day) |
 | `QUIET_HOURS` | `0-6` | Local hours with no changes (`22-7` wraps; `off` disables) |
 | `TZ` | system | Time zone, e.g. `CET-1CEST,M3.5.0,M10.5.0/3` for Central Europe |
 | `RCLONE_BIN` | `~/bin/rclone`, else `rclone` on PATH | rclone binary to use |
 | `DITHER` | `on` | Dither to the panel's gray levels |
 | `GRAY_LEVELS` | `16` | Gray levels to dither to |
 | `AUTO_CONTRAST` | `on` | Stretch dull photos to full black–white |
+| `SLEEP_SCREEN` | `on` | Show the current photo as xochitl's sleep screen |
+| `SLEEP_SCREEN_PATH` | `/usr/share/remarkable/suspended.png` | xochitl's sleep image |
 
 ---
 

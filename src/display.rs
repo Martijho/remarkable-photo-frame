@@ -115,22 +115,16 @@ pub fn changed_region(a: &RgbImage, b: &RgbImage) -> Option<Region> {
     })
 }
 
-/// Whether the image's shape is the other way round from the screen's
-/// (landscape image on the portrait screen), so turning it 90° fits better.
-pub fn should_rotate(w: u32, h: u32) -> bool {
+/// Whether an image of this (upright) size is landscape, i.e. the other way
+/// round from the portrait screen, so only a middle slice of it would show.
+pub fn is_landscape(w: u32, h: u32) -> bool {
     (w > h) != (WIDTH > HEIGHT) && w != h
 }
 
-/// Rotate to match the screen's orientation, then scale and center-crop so it
-/// fills the whole screen (no black bars).
+/// Scale and center-crop to the screen's aspect ratio so it fills the whole
+/// screen (no black bars). The tablet stands upright, so images are never
+/// rotated: a landscape photo shows its middle part.
 pub fn fit_image(src: &RgbImage) -> RgbImage {
-    let rotated;
-    let src = if should_rotate(src.width(), src.height()) {
-        rotated = imageops::rotate90(src);
-        &rotated
-    } else {
-        src
-    };
     let (w, h) = (u64::from(src.width()), u64::from(src.height()));
     let (sw, sh) = (u64::from(WIDTH), u64::from(HEIGHT));
     // Largest region of the source with the screen's aspect ratio, centered.
@@ -153,6 +147,21 @@ pub fn fit_image(src: &RgbImage) -> RgbImage {
     // Triangle is several times faster than Lanczos3 and looks the same after
     // RGB565 on e-ink.
     imageops::resize(&cropped, WIDTH, HEIGHT, FilterType::Triangle)
+}
+
+/// An image file's upright size (after its EXIF orientation), read from the
+/// header only — much cheaper than decoding it.
+pub fn upright_size(path: &Path) -> image::ImageResult<(u32, u32)> {
+    use image::metadata::Orientation::*;
+    use image::{ImageDecoder, ImageReader};
+    let mut decoder = ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    Ok(match decoder.orientation().unwrap_or(NoTransforms) {
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => (h, w),
+        _ => (w, h),
+    })
 }
 
 /// Decode an image file, honour its EXIF orientation (phones store portrait
@@ -513,10 +522,10 @@ mod tests {
     }
 
     #[test]
-    fn rotation_rule() {
-        assert!(should_rotate(4032, 3024)); // landscape photo
-        assert!(!should_rotate(3024, 4032)); // portrait photo
-        assert!(!should_rotate(1000, 1000)); // square
+    fn landscape_rule() {
+        assert!(is_landscape(4032, 3024)); // landscape photo
+        assert!(!is_landscape(3024, 4032)); // portrait photo
+        assert!(!is_landscape(1000, 1000)); // square
     }
 
     #[test]
@@ -551,13 +560,18 @@ mod tests {
     }
 
     #[test]
-    fn landscape_is_rotated_then_cropped() {
-        // 16:9 landscape → rotated to 9:16 portrait, taller than 3:4 → top and
-        // bottom trimmed. No black bars anywhere.
-        let src = RgbImage::from_pixel(1920, 1080, Rgb([10, 200, 10]));
+    fn landscape_is_center_cropped_not_rotated() {
+        // 1920×1080: the middle 810 columns (3:4) are kept. A marker at the
+        // left of that middle part ends up at the left edge, not rotated to
+        // the top.
+        let left = (1920 - 810) / 2;
+        let src = striped(1920, 1080, left);
         let out = fit_image(&src);
         assert_eq!(out.dimensions(), (WIDTH, HEIGHT));
-        assert!(out.pixels().all(|p| p == &Rgb([10, 200, 10])));
+        for y in [0, HEIGHT / 2, HEIGHT - 1] {
+            assert!(out.get_pixel(0, y)[0] > 128, "marker at left edge, y={y}");
+            assert!(out.get_pixel(WIDTH / 2, y)[0] < 128);
+        }
     }
 
     #[test]
@@ -573,6 +587,7 @@ mod tests {
         // sideways (400×300) with EXIF orientation 8, like a phone camera. Ignoring
         // the tag would rotate it the wrong way and put blue on top.
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/exif-orientation-8.jpg");
+        assert_eq!(upright_size(&p).unwrap(), (300, 400));
         let out = load_frame(&p).unwrap();
         let top = out.get_pixel(WIDTH / 2, HEIGHT / 4);
         let bottom = out.get_pixel(WIDTH / 2, HEIGHT * 3 / 4);

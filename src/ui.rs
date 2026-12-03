@@ -40,7 +40,9 @@ const BTN_H: i32 = 100;
 const PAD: i32 = 24;
 
 /// Choices for how often the photo changes, in minutes.
-pub const INTERVAL_OPTIONS: [u32; 6] = [15, 30, 60, 120, 180, 240];
+pub const INTERVAL_OPTIONS: [u32; 7] = [15, 30, 60, 120, 180, 240, DAY_MINUTES];
+/// Once a day (at the end of the quiet hours, or at midnight without them).
+pub const DAY_MINUTES: u32 = 24 * 60;
 const DROP_H: i32 = INTERVAL_OPTIONS.len() as i32 * DROP_ITEM_H;
 const BASE_H: i32 = TITLE_H + 2 * ROW_H + SEP_H + BTN_H + PAD;
 const OPEN_H: i32 = BASE_H + DROP_H;
@@ -73,9 +75,10 @@ fn font() -> &'static FontArc {
     FONT.get_or_init(|| FontArc::try_from_slice(FONT_BYTES).expect("embedded font is valid"))
 }
 
-/// `15 min`, `1 hour`, `3 hours`.
+/// `15 min`, `1 hour`, `3 hours`, `1 day`.
 pub fn interval_label(minutes: u32) -> String {
     match minutes {
+        DAY_MINUTES => "1 day".into(),
         60 => "1 hour".into(),
         m if m % 60 == 0 => format!("{} hours", m / 60),
         m => format!("{m} min"),
@@ -1003,6 +1006,7 @@ mod tests {
         assert_eq!(interval_label(60), "1 hour");
         assert_eq!(interval_label(180), "3 hours");
         assert_eq!(interval_label(90), "90 min");
+        assert_eq!(interval_label(DAY_MINUTES), "1 day");
     }
 
     #[test]
